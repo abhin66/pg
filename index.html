@@ -227,6 +227,10 @@ main{padding-bottom:calc(116px + env(safe-area-inset-bottom))}}
 .pdf-preview iframe{display:block;width:100%;height:100%;border:0;touch-action:pan-x pan-y pinch-zoom}
 .pdf-download{display:flex;align-items:center;justify-content:center;width:100%;margin-top:10px;text-decoration:none}
 /* Rent checkout */
+#sync-warning:not([hidden]){display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 14px;margin:4px 18px 2px;border-radius:12px;background:var(--card);font-size:12px;line-height:1.45;font-weight:600;border:1px solid var(--bd)}
+#sync-warning[hidden],#rent-status[hidden]{display:none}
+#rent-status{border-radius:12px;background:var(--bg2);color:var(--tx);padding:12px;font-weight:700}
+#rent-status.rent-error{border-left:3px solid var(--err)}
 .rent-pay{overflow-wrap:anywhere}
 .rent-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .rent-head h2{font-size:30px;letter-spacing:-.04em;font-variant-numeric:tabular-nums}
@@ -1576,7 +1580,8 @@ window.qrPng=function(text){
 
 })();
 </script>
-<script src="./rent-payments.js?v=1"></script>
+<script src="./rent-payments.js?v=2"></script>
+<script src="./shared-state.js?v=1"></script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 <script>
 const $=s=>document.querySelector(s),A=$('#app'),H=document.documentElement;
@@ -1683,7 +1688,9 @@ async function boot(){
    if(p?.role==='admin'){await hydrateAdmin(!(await loadAdmin()));startRealtime();S.role='owner';S.tab=0;afterLoad();shell();backfillPhotos();retryPendingTenantDeletions();return}
    if(p){lrole='tenant';if(await enterTenant(session.user))return;await sb.auth.signOut()}
   }
- }catch(err){}
+ }catch(err){
+  if(err?.code==='ADMIN_READ') {login();return toast(err.message)}
+ }
  login();
 }
 document.addEventListener('input',e=>{const t=e.target;if(!t.matches||!t.matches('[data-o]'))return;t.value=t.value.replace(/\D/g,'').slice(-1);const all=[...document.querySelectorAll('[data-o]')],i=all.indexOf(t);if(t.value&&all[i+1])all[i+1].focus()});
@@ -1714,30 +1721,115 @@ async function syncRecords(){
   if(adm)for(const id of Object.keys(_recs))if(!alive.has(id)){const{error}=await sb.from('records').delete().eq('id',id);if(!error)delete _recs[id]}
  }finally{_rbusy=false}
 }
-async function saveAdmin(){
- if(S.role!=='owner')return;
- const a=snapAdmin(),s=JSON.stringify(a);
- if(s!==_last&&!_busy){
-  _busy=true;
-  try{
-   const rows=[{key:'admin',data:a},{key:'pub',data:{meals:MEALS,tm:TM,upi:S.upi,acn:S.acn,pq:S.pq}}],keep=[];
-   S.tenants.forEach(t=>{if(t.uid){keep.push('t:'+t.uid);rows.push({key:'t:'+t.uid,data:t})}});
-   const{error}=await sb.from('app_state').upsert(rows);
-   if(error)toast('Save failed: '+error.message);
-   else{_last=s;const{data:ex}=await sb.from('app_state').select('key').like('key','t:%');const gone=(ex||[]).map(r=>r.key).filter(k=>!keep.includes(k));if(gone.length)await sb.from('app_state').delete().in('key',gone)}
-  }finally{_busy=false}
- }
- await syncRecords();
+let adminStore = null, lastMenu = '', savePaused = false, nextSaveAt = 0;
+let savedRent = PgShared.rent(null), rentForm = null, rentNotice = '', rentError = false;
+
+function showSyncNotice(message = '') {
+  const banner = $('#sync-warning');
+  if (!banner) return;
+  banner.hidden = !message;
+  banner.querySelector('span').textContent = message;
 }
-async function loadAdmin(){
- const{data,error}=await sb.from('app_state').select('data').eq('key','admin').maybeSingle(),d=data?.data;
- if(error)throw new Error('Could not load admin settings. Please sign in again.');
- rentDraft=null;
- S.upi='';S.pq='';S.acn='';
- if(d){SYNC_KEYS.forEach(k=>{if(d[k]!==undefined)S[k]=d[k]});(d.meals||[]).forEach((r,i)=>{MEALS[i]=r});(d.tm||[]).forEach((r,i)=>{TM[i]=r});_last=JSON.stringify(snapAdmin());
-  if(S.pq && await RentUPI.legacyImage(S.pq))rentDraft='';
- }
- await loadRecords();return !!d;
+
+async function saveAdmin() {
+  if (S.role !== 'owner' || !adminStore) return;
+  const store = adminStore;
+  if (!_busy && !savePaused && Date.now() >= nextSaveAt) {
+    const a = snapAdmin(), s = JSON.stringify(a);
+    const menu = JSON.stringify([MEALS,TM]);
+    if (s !== _last || menu !== lastMenu) {
+      _busy = true;
+      try {
+        if (s !== _last) {
+          // General autosaves never overwrite the tenant-facing payment settings.
+          const rows = [{key:'admin',data:a}], keep = new Set();
+          S.tenants.forEach(t => {
+            if (t.uid) {
+              const key = 't:' + t.uid;
+              keep.add(key);
+              rows.push({key,data:t});
+            }
+          });
+          const {error} = await sb.from('app_state').upsert(rows);
+          if (error) throw error;
+          if (adminStore !== store) return;
+          const {data:ex,error:lookupError} = await sb.from('app_state').select('key').like('key','t:%');
+          if (lookupError) throw lookupError;
+          const gone = (ex || []).map(r=>r.key).filter(k=>!keep.has(k));
+          if (gone.length && adminStore === store) {
+            const {error:removeError} = await sb.from('app_state').delete().in('key',gone);
+            if (removeError) throw removeError;
+          }
+          if (adminStore !== store) return;
+          _last = s;
+        }
+        if (menu !== lastMenu && adminStore === store) {
+          const [meals,tm] = JSON.parse(menu);
+          await store.publishMenu(meals,tm);
+          if (adminStore !== store) return;
+          lastMenu = menu;
+        }
+        if (adminStore === store) {
+          nextSaveAt = 0;
+          showSyncNotice();
+        }
+      } catch (err) {
+        if (adminStore !== store) return;
+        savePaused = PgShared.denied(err);
+        nextSaveAt = Date.now() + 30000;
+        showSyncNotice(savePaused
+          ? 'Admin sync paused. Database access denied. Changes may be unsaved.'
+          : 'Admin sync interrupted. Changes may be unsaved.');
+      } finally { _busy = false; }
+    } else {
+      showSyncNotice();
+    }
+  }
+  if (adminStore === store) await syncRecords();
+}
+
+async function loadAdmin() {
+  const {data,error} = await sb.from('app_state').select('data').eq('key','admin').maybeSingle();
+  if (error) throw Object.assign(new Error(PgShared.denied(error)
+    ? 'Supabase blocked access to admin data. Check app_state permissions.'
+    : 'Could not load admin data. Check your connection and retry.'), {code:'ADMIN_READ'});
+  const d = data?.data;
+  savePaused = false;
+  nextSaveAt = 0;
+  _last = '';
+  S.upi = ''; S.pq = ''; S.acn = '';
+  if (d) {
+    SYNC_KEYS.forEach(k => { if (d[k] !== undefined) S[k] = d[k]; });
+    (d.meals || []).forEach((r,i) => { MEALS[i] = r; });
+    (d.tm || []).forEach((r,i) => { TM[i] = r; });
+    _last = JSON.stringify(snapAdmin());
+  }
+  lastMenu = JSON.stringify([MEALS,TM]);
+  const store = PgShared.create(sb, () => store === adminStore && S.role === 'owner');
+  adminStore = store;
+  rentForm = null;
+  savedRent = PgShared.rent(null);
+  rentError = false;
+  rentNotice = '';
+  try {
+    const shared = await PgShared.read(sb);
+    savedRent = PgShared.rent(shared);
+    if (savedRent.pq && await RentUPI.legacyImage(savedRent.pq)) {
+      rentForm = {...savedRent,pq:''};
+      rentNotice = 'The old sample image was ignored. Check the UPI ID and save the details.';
+    } else if (!shared && d && (d.upi || d.pq)) {
+      rentForm = PgShared.rent(d);
+      if (rentForm.pq && await RentUPI.legacyImage(rentForm.pq)) rentForm.pq = '';
+      rentNotice = 'Draft from the admin account. Check the recipient and save to publish.';
+    } else if (savedRent.upi || savedRent.pq) {
+      rentNotice = 'Loaded the saved rent settings.';
+    }
+  } catch (err) {
+    rentError = true;
+    rentNotice = 'Could not read the saved payment details. Reload before editing.';
+  }
+  await loadRecords();
+  return !!d;
 }
 async function pullTenant(uid){
  const[{data:p},{data:m}]=await Promise.all([sb.from('app_state').select('data').eq('key','pub').maybeSingle(),sb.from('app_state').select('data').eq('key','t:'+uid).maybeSingle()]);
@@ -1798,7 +1890,7 @@ function login(){
 }
 function shell(){const t=TABS[S.role];A.className='';
 A.innerHTML=`<aside><div class="brand"><i>${ic('bed',22)}</i>FAZIYO PG</div><nav style="--n:${t.length};--i:0"><div class="ind"></div>${t.map((x,i)=>`<button data-a="tab" data-v="${i}">${ic(x[1])}${x[0]}</button>`).join('')}</nav></aside>
-<div class="mw"><header><div><div id="hsm"></div><h1 id="ttl"></h1></div><div class="ha"><button class="ib" id="sbtn" data-a="stoggle" aria-label="Search" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>${S.role=='tenant'?`<button class="ib" data-a="logout" aria-label="Log out" title="Log out">${ic('out',20)}</button>`:''}${themeBtn}</div></header><main id="mn"></main></div>`;view(false)}
+<div class="mw"><header><div><div id="hsm"></div><h1 id="ttl"></h1></div><div class="ha"><button class="ib" id="sbtn" data-a="stoggle" aria-label="Search" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></button>${S.role=='tenant'?`<button class="ib" data-a="logout" aria-label="Log out" title="Log out">${ic('out',20)}</button>`:''}${themeBtn}</div></header>${S.role==='owner'?'<div id="sync-warning" role="status" hidden><span></span><button class="sm" data-a="retrysync">Retry</button></div>':''}<main id="mn"></main></div>`;view(false)}
 function paint(ns){const t=TABS[S.role],m=$('#mn');$('#ttl').textContent=(S.role=='owner'&&S.tab==4?(S.oo=='Approval'?'Approvals':S.oo=='Complaints'?'Complaints':S.oo=='Menu'?'Menu':'Others'):t[S.tab][2]);{const h=$('#hsm');if(h)h.innerHTML='<small>'+hsmText()+'</small>'}{const sb=$('#sbtn');if(sb){sb.hidden=!(S.role=='owner'&&(S.tab==2||S.tab==3));sb.classList.toggle('sb-on',!!S.so)}}document.querySelectorAll('nav button').forEach((b,i)=>{b.classList.toggle('on',i==S.tab);b.querySelectorAll('.nav-notify-dot').forEach(dot=>dot.remove());if(S.role==='owner'){const hasPendingPayments=i===2&&(S.pays||[]).some(x=>x.st==='pending');const hasPendingRegistrations=i===4&&(S.registrations||[]).some(x=>x.status==='pending');if(hasPendingPayments||hasPendingRegistrations){const d=document.createElement('span');d.className='nav-notify-dot';d.setAttribute('aria-label',hasPendingPayments?'Payment approvals pending':'Tenant registrations pending');b.appendChild(d)}}});$('nav').style.setProperty('--i',S.tab);m.innerHTML=`<div class="pg ${ns?'ns':''}">${SC[S.role][S.tab]()}</div>`;m.classList.remove('out');document.querySelectorAll('.days').forEach(d=>{const b=d.querySelector('button.on');if(b)d.scrollLeft+=b.getBoundingClientRect().left-d.getBoundingClientRect().left-(d.clientWidth-b.offsetWidth)/2});counts();bars()}
 function view(anim=true){const m=$('#mn');if(anim){m.classList.add('out');setTimeout(()=>{m.scrollTop=0;paint()},150)}else paint()}
 function soft(){const m=$('#mn'),y=m.scrollTop,v={};m.querySelectorAll('[id]').forEach(e=>{if('value'in e)v[e.id]=e.value});paint(true);m.scrollTop=y;for(const k in v){const e=$('#'+k);if(e)e.value=v[k]}}
@@ -1873,20 +1965,47 @@ const SC={tenant:[
 ()=>{const d=S.day;return `<div class="days w">${DN.map((x,i)=>`<button data-a="day" data-v="${i}" class="${d==i?'on':''}">${x}<b>${weekDateNum(i)}</b></button>`).join('')}</div>${MEALS[d].map((m,i)=>`<div class="card"><b>${ML[i]}</b><div style="margin:4px 0">${tEsc(m)}</div><span class="mut">${tEsc(TM[i])}</span></div>`).join('')}`},
 ()=>{const t=S.tenantSession?S.tenants[S.tenantSession.index]:null;if(!t)return '<div class="card mut">Profile details will appear here after approval.</div>';const rows=[['Full name',t.n],['Mobile number',t.ph],['Email address',t.em],['Address',t.addr],['Occupation',t.occupation],['Room and bed',`${t.pg||pgForBed(t.bed)} · ${bedDisplay(t.bed)}`],['Monthly rent',inr(t.rent)],['Joining date',t.j]];const docs=t.docs||{};return `<div class="card w"><div style="display:flex;align-items:center;gap:14px;margin-bottom:16px">${t.photo?`<img src="${t.photo}" alt="Tenant photo" style="width:72px;height:72px;border-radius:50%;object-fit:cover">`:`<div class="other-avatar" style="width:72px;height:72px;margin:0">${tEsc((t.n||'T').slice(0,1))}</div>`}<div><b style="font-size:19px">${tEsc(t.n)}</b><div class="mut">Verified tenant</div></div></div>${rows.map(([k,v])=>`<div class="row"><span class="mut">${k}</span><b style="text-align:right;max-width:60%;overflow-wrap:anywhere">${tEsc(v||'—')}</b></div>`).join('')}<div style="padding-top:12px"><b>Submitted documents</b>${['ID proof','Photo'].map(k=>{const d=docs[k];return `<div class="row"><span>${k}</span>${isDoc(d)?`<button class="sm" data-a="tenantdocview" data-v="${k}">View</button>`:'<span class="mut">Submitted</span>'}</div>`}).join('')}</div></div><div class="other-brand">© imagination<span>studios</span></div>`}
 ]};
-let rentDraft = null;
-const paymentQr = () => rentDraft === null ? S.pq : rentDraft;
+let publishingRent = false;
+const paymentQr = () => (rentForm || savedRent).pq;
+function rentStatus(text, isError = false) {
+  rentNotice = text;
+  rentError = isError;
+  const el = $('#rent-status');
+  if (el) {
+    el.textContent = text;
+    el.classList.toggle('rent-error',isError);
+    el.hidden = !text;
+  }
+}
+function editRent(changes = {}) {
+  if (S.role !== 'owner' || publishingRent) return;
+  rentForm = {
+    upi:$('#qu')?.value || '',
+    acn:$('#qa')?.value || '',
+    pq:paymentQr(),
+    ...changes
+  };
+  rentStatus('Preview only. Tap Save details to publish changes to tenants.');
+}
+document.addEventListener('input', e => {
+  if (e.target.id === 'qu' || e.target.id === 'qa') editRent();
+});
 const QRSET = () => {
-  const src = paymentQr();
+  const fields = rentForm || savedRent;
+  const src = fields.pq;
   const hasImage = RentUPI.validImage(src);
+  const preview = !hasImage && RentUPI.standee(fields.upi.trim());
+  const shown = hasImage ? src : preview ? qrPng('upi://pay?' + preview.query) : '';
   return `<div class="card w rent-setup">
     <div class="row" style="padding-top:0"><b>Payment QR and details</b>
     <button class="sm" data-a="qrpick">${hasImage?'Change QR':'Upload QR'}</button></div>
-    ${hasImage?`<div style="text-align:center"><img src="${src}" alt="Rent payment QR"><br><button class="sm" data-a="qrremove">Remove QR</button></div>`:''}
-    <p class="rent-note">Upload a reusable UPI QR with no fixed amount. Check the recipient below before saving. Tenants can save the QR and enter their rent in their UPI app.</p>
+    <p id="rent-status" class="rent-note ${rentError?'rent-error':''}" role="status" ${rentNotice?'':'hidden'}>${tEsc(rentNotice)}</p>
+    ${shown?`<div style="text-align:center"><img src="${shown}" alt="Rent payment QR"><br>${hasImage?'<button class="sm" data-a="qrremove">Remove QR</button>':'<span class="mut">QR generated from the Paytm UPI ID</span>'}</div>`:''}
+    <p class="rent-note">Use a reusable UPI QR with no fixed amount. Check the UPI ID before saving. The QR appears under Pay rent during the payment window.</p>
     <label class="lbl" for="qu">UPI ID</label>
-    <input id="qu" placeholder="yourpg@upi" autocapitalize="none" spellcheck="false" maxlength="192" value="${tEsc(S.upi)}">
+    <input id="qu" placeholder="yourpg@upi" autocapitalize="none" spellcheck="false" maxlength="192" value="${tEsc(fields.upi)}">
     <label class="lbl" for="qa">Bank details (optional)</label>
-    <textarea id="qa" rows="2" placeholder="Name, account number, IFSC">${tEsc(S.acn)}</textarea>
+    <textarea id="qa" rows="2" placeholder="Name, account number, IFSC">${tEsc(fields.acn)}</textarea>
     <button class="btn" data-a="qrsave">Save details</button>
   </div>`;
 };
@@ -2155,7 +2274,7 @@ const sx=(m,k,v)=>{const y=S.yr;if(isCur(y,m))S.exp[k]=v;else S.xo[xoKey(y,m,k)]
 // A new QR remains a draft until the owner saves the matching UPI ID.
 async function stageRentQR(file) {
   const button = $('.rent-setup [data-a="qrsave"]');
-  if (S.role !== 'owner' || !button || button.disabled) return;
+  if (S.role !== 'owner' || !button || button.disabled || publishingRent) return;
   await lock(button, async () => {
     if (file.size > 6*1024*1024 || !/^image\/(png|jpeg|webp)$/.test(file.type)) {
       throw new Error('Choose a PNG, JPEG or WebP QR up to 6 MB.');
@@ -2169,53 +2288,63 @@ async function stageRentQR(file) {
     const parsed = await RentUPI.readImage(src);
     if (!button.isConnected || S.role !== 'owner') return;
     // Store a compact QR with just the original UPI payload, not the background photo.
-    rentDraft = qrPng('upi://pay?' + parsed.query);
+    editRent({upi:parsed.id,pq:qrPng('upi://pay?' + parsed.query)});
     soft();
     $('#qu').value = parsed.id;
-    toast('QR read. Check the UPI ID and tap Save details.');
   });
 }
 
 async function saveRentSettings(button) {
-  if (S.role !== 'owner') return;
-  await lock(button, async () => {
-    const input = $('#qu'), id = input.value.trim(), bank = $('#qa').value.trim();
-    const src = paymentQr() || '';
-    if (id && !RentUPI.validId(id)) {
-      bad(input);
-      throw new Error('Enter a UPI ID such as name@bank.');
-    }
-    let account = id;
-    if (src) {
-      const qr = await RentUPI.readImage(src);
-      if (id && id.toLowerCase() !== qr.id.toLowerCase()) {
+  if (S.role !== 'owner' || !adminStore || publishingRent) return;
+  const form = button.closest('.rent-setup'), store = adminStore;
+  const input = $('#qu'), bankInput = $('#qa');
+  const id = input.value.trim(), bank = bankInput.value.trim(), src = paymentQr() || '';
+  const edits = {upi:id,acn:bank,pq:src};
+  rentForm = edits;
+  publishingRent = true;
+  const controls = [...form.querySelectorAll('input, textarea, button')];
+  controls.forEach(c => c.disabled = true);
+  try {
+    await lock(button, async () => {
+      if (id && !RentUPI.validId(id)) {
         bad(input);
-        throw new Error('The UPI ID differs from the QR. Change or remove the QR before saving.');
+        return rentStatus('Enter a UPI ID such as name@bank.',true);
       }
-      account = qr.id;
-    }
-    if (!button.isConnected || S.role !== 'owner' || src !== (paymentQr() || '') ||
-        id !== input.value.trim() || bank !== $('#qa').value.trim()) {
-      throw new Error('Details changed. Check them and save again.');
-    }
-    if (_busy) throw new Error('A save is in progress. Try again in a moment.');
-    const previous = {upi:S.upi, acn:S.acn, pq:S.pq};
-    Object.assign(S, {upi:account, acn:bank, pq:src});
-    try {
-      await saveAdmin();
-    } finally {
-      const saved = JSON.parse(_last || '{}');
-      if (saved.upi !== account || saved.pq !== src || saved.acn !== bank) {
-        if (S.role === 'owner') Object.assign(S, previous);
-        throw new Error('Payment details were not saved. Check the connection and retry.');
+      if (src) {
+        let qr;
+        try { qr = await RentUPI.readImage(src); }
+        catch (e) { return rentStatus(e.message,true); }
+        if (id && id.toLowerCase() !== qr.id.toLowerCase()) {
+          bad(input);
+          return rentStatus('The UPI ID differs from the QR. Change or remove the QR before saving.',true);
+        }
+        edits.upi = qr.id;
       }
-    }
-    if (S.role !== 'owner') return;
-    rentDraft = null;
-    if (input.isConnected) input.value = account;
-    soft();
-    toast('Payment details saved');
-  });
+      if (adminStore !== store || !button.isConnected || S.role !== 'owner') return;
+      rentStatus('Saving and checking the tenant payment details…');
+      try {
+        const shared = await store.publishRent(edits, savedRent);
+        if (adminStore !== store) return;
+        savedRent = PgShared.rent(shared);
+        rentForm = null;
+        rentStatus(savedRent.upi || savedRent.pq
+          ? 'Saved and checked in the tenant payment settings.'
+          : 'Saved. No UPI QR is configured.');
+        if (input.isConnected) input.value = savedRent.upi;
+        soft();
+      } catch (err) {
+        if (adminStore !== store) return;
+        rentStatus(PgShared.denied(err)
+          ? 'Not published. Supabase denied access. Keep this preview and retry after permissions are fixed.'
+          : err?.code === 'STALE'
+            ? 'Payment settings changed elsewhere. Reload and check the recipient before saving.'
+            : 'Could not verify the save. Check your connection and retry before collecting rent.',true);
+      }
+    });
+  } finally {
+    publishingRent = false;
+    controls.forEach(c => c.disabled = false);
+  }
 }
 
 function paymentUnavailable(message) {
@@ -2236,9 +2365,16 @@ async function openRentPayment(button) {
   try {
     await lock(button, async () => {
       // Read current owner settings on each checkout. Never reuse a previous session's payee.
-      const {data, error} = await sb.from('app_state').select('data').eq('key','pub').maybeSingle();
-      if (error || !data?.data) throw new Error('Could not load the payment details. Check your connection and try again.');
-      const settings = data.data;
+      let settings;
+      try { settings = await PgShared.read(sb); }
+      catch (err) {
+        if (session !== S.tenantSession) return;
+        return paymentUnavailable(PgShared.denied(err)
+          ? 'The database denied access to the rent QR. Please tell the admin.'
+          : 'Could not load the payment details. Check your connection and try again.');
+      }
+      if (session !== S.tenantSession) return;
+      if (!settings) return paymentUnavailable('No payment details are available. Ask the admin to publish them.');
       const bank = String(settings.acn || '').trim();
       let payee;
       try {
@@ -2307,7 +2443,7 @@ forgotopen(){tenantMode='forgot';login()},async forgotcontinue(v,a){const e=$('#
 async regdocview(v){const[i,k]=v.split('|');const d=await docData(S.registrations[+i]?.docs?.[k]);if(typeof d=='string'&&d.startsWith('data:')){const pdfUrl=d.startsWith('data:application/pdf')?await docPdfUrl(d):null;const body=pdfUrl?`<div class="pdf-preview"><iframe src="${pdfUrl}" title="${k}" style="width:100%;height:100%;min-height:0;border:0;border-radius:12px"></iframe></div><a class="btn ghost pdf-download" href="${pdfUrl}" download="${(k||'document').replace(/[^a-z0-9_-]/gi,'-')}.pdf">Download PDF</a>`:`<img src="${d}" alt="${k}" style="display:block;max-width:100%;max-height:70vh;object-fit:contain;margin:auto;border-radius:12px">`;sheet(`<div class="row"><b>${k}</b><button class="sm" data-a="close">Close</button></div><div style="margin-top:12px">${body}</div>`)}else toast('No uploaded file available to view')},regview(v){const x=S.registrations[+v];if(!x)return;const beds=Object.keys(S.beds).filter(b=>S.beds[b]==='v');sheet(`<h2 style="margin-bottom:8px">Tenant registration</h2><div class="row"><span class="mut">Name</span><b>${tEsc(x.name)}</b></div><div class="row"><span class="mut">Email</span><b>${tEsc(x.email)}</b></div><div class="row"><span class="mut">Mobile</span><b>${tEsc(x.mobile)}</b></div><div class="row"><span class="mut">Address</span><span style="text-align:right">${tEsc(x.address)}</span></div><div class="row"><span class="mut">Occupation</span><span>${tEsc(x.occupation||'—')}</span></div><div class="row"><span class="mut">ID proof</span>${x.docs?.['ID proof']?`<button class="sm" data-a="regdocview" data-v="${+v}|ID proof">View submitted ID</button>`:'Not submitted'}</div><div class="row"><span class="mut">Photo</span>${x.docs?.Photo?`<button class="sm" data-a="regdocview" data-v="${+v}|Photo">View submitted photo</button>`:'Not submitted'}</div><span class="lbl">Assign available bed</span><select id="regbed"><option value="">Select a vacant bed</option>${beds.map(b=>`<option value="${tEsc(b)}">Room ${bedDisplay(b)} · ${pgForBed(b)}</option>`).join('')}</select><span class="lbl">Monthly rent (₹)</span><input id="regrent" type="number" min="0" placeholder="Enter rent"><span class="lbl">Security deposit (₹)</span><input id="regdep" type="number" min="0" placeholder="Enter deposit"><span class="lbl">Joining date</span><input id="regjoin" type="date" max="${TODAY_ISO}" value="${TODAY_ISO}"><button class="btn" style="margin-top:8px" data-a="regapprove" data-v="${+v}">Verify & approve</button><button class="btn ghost" data-a="regreject" data-v="${+v}">Reject registration</button><button class="btn ghost" data-a="close">Close</button>`);},
 async regapprove(v,a){const x=S.registrations[+v],b=$('#regbed'),r=$('#regrent'),d=$('#regdep'),jn=$('#regjoin');if(!x||x.status!=='pending')return;if(!b.value||S.beds[b.value]!=='v')return toast('Select an available bed');if(!r.value||+r.value<0)return toast('Enter monthly rent');if(!d.value||+d.value<0)return toast('Enter security deposit');if(!jn||!jn.value){bad(jn);return toast('Select the joining date')}if(jn.value>TODAY_ISO){bad(jn);return toast('Joining date cannot be in the future')}const bed=b.value,rent=+r.value,dep=+d.value,jd=jn.value;await lock(a,async()=>{const when=new Date().toISOString();const{data,error}=await sb.from('registrations').update({status:'approved',bed,rent,deposit:dep,reviewed_at:when}).eq('id',x.id).eq('status','pending').select('id');if(error)return toast(/one_tenant_per_bed/.test(error.message)?'That bed is already assigned':'Could not save approval: '+error.message);if(!data||!data.length)return toast('This registration was already reviewed');x.status='approved';x.bed=bed;x.rent=rent;x.deposit=dep;x.reviewed=when;const nt=tenantFromReg(x,jd);S.tenants.push(nt);S.beds[bed]='o';refreshCycles();attachPhoto(nt).then(ch=>{if(ch)soft()});document.querySelectorAll('.ov').forEach(o=>o.remove());soft();toast(x.name+' verified and assigned to Room '+bedDisplay(bed))})},
 async regreject(v,a){const x=S.registrations[+v];if(!x||x.status!=='pending')return;await lock(a,async()=>{const when=new Date().toISOString();const{data,error}=await sb.from('registrations').update({status:'rejected',reviewed_at:when}).eq('id',x.id).eq('status','pending').select('id');if(error)return toast('Could not save rejection: '+error.message);if(!data||!data.length)return toast('This registration was already reviewed');x.status='rejected';x.reviewed=when;document.querySelectorAll('.ov').forEach(o=>o.remove());soft();toast('Registration rejected and saved to review history')})},
-logout(){sheet(`<h2 style="margin-bottom:6px">Log out?</h2><p class="mut" style="line-height:1.6;margin-bottom:18px">Are you sure you want to log out of FAZIYO PG?</p><button class="btn" style="margin-bottom:10px" data-a="logoutconfirm">Log out</button><button class="btn ghost" style="margin:0" data-a="close">Cancel</button>`)},logoutconfirm(){document.querySelectorAll('.ov').forEach(o=>o.remove());stopRealtime();sb&&sb.auth.signOut();S.role=null;S.tenantSession=null;S.registrations=[];S.pq='';S.upi='';S.acn='';rentDraft=null;tenantMode='signin';login()},tab(v){if(+v==S.tab)return;S.tab=+v;S.oo='All';S.pv='Overview';S.expCat=null;const nv=$('nav');nv&&nv.style.setProperty('--i',+v);view()},dashopen(v){if(v=='payments'){S.tab=2;S.ot='Payments'}else if(v=='complaints'){S.tab=4;S.oo='Complaints'}else if(v=='menu'){S.tab=4;S.oo='Menu'}else if(v=='approvals'){S.tab=4;S.oo='Approval'}const nv=$('nav');nv&&nv.style.setProperty('--i',S.tab);view()},method(v){S.pay=v;soft()},
+logout(){sheet(`<h2 style="margin-bottom:6px">Log out?</h2><p class="mut" style="line-height:1.6;margin-bottom:18px">Are you sure you want to log out of FAZIYO PG?</p><button class="btn" style="margin-bottom:10px" data-a="logoutconfirm">Log out</button><button class="btn ghost" style="margin:0" data-a="close">Cancel</button>`)},logoutconfirm(){document.querySelectorAll('.ov').forEach(o=>o.remove());stopRealtime();sb&&sb.auth.signOut();S.role=null;S.tenantSession=null;S.registrations=[];S.pq='';S.upi='';S.acn='';rentForm=null;savedRent=PgShared.rent(null);rentNotice='';adminStore=null;savePaused=false;nextSaveAt=0;tenantMode='signin';login()},tab(v){if(+v==S.tab)return;S.tab=+v;S.oo='All';S.pv='Overview';S.expCat=null;const nv=$('nav');nv&&nv.style.setProperty('--i',+v);view()},dashopen(v){if(v=='payments'){S.tab=2;S.ot='Payments'}else if(v=='complaints'){S.tab=4;S.oo='Complaints'}else if(v=='menu'){S.tab=4;S.oo='Menu'}else if(v=='approvals'){S.tab=4;S.oo='Approval'}const nv=$('nav');nv&&nv.style.setProperty('--i',S.tab);view()},method(v){S.pay=v;soft()},
 pay(v,a){return openRentPayment(a)},
 saveqr(v,a){
  const src=a.closest('.rent-pay').querySelector('.rent-img').src;
@@ -2325,7 +2461,18 @@ payno(v){window._pn=+v;sheet(`<h2 style="margin-bottom:6px">Reject this payment?
 payno2(){const x=S.pays[window._pn];if(!x)return;x.st='rejected';x.reviewedAt=Date.now();x.note=($('#rjn').value||'').trim();document.querySelectorAll('.ov').forEach(o=>o.remove());soft();toast('Payment rejected')},
 payview(v){const x=S.pays[+v];if(!x)return;sheet(`<h2 style="margin-bottom:4px">${tEsc(x.n)} · Room ${bedDisplay(x.bed)}</h2><div class="row"><span class="mut">Amount</span><b>${inr(x.amt)}</b></div><div class="row"><span class="mut">UTR</span><b>${tEsc(x.utr)}</b></div><div class="row"><span class="mut">Submitted</span><b>${x.on}</b></div>${x.img?`<img src="${x.img}" alt="Payment screenshot" style="width:100%;max-height:340px;object-fit:contain;border-radius:12px;margin:12px 0;background:var(--bg2)">`:''}${x.st=='pending'?`<div style="display:flex;gap:10px"><button class="btn" style="margin:0;flex:1" data-a="payok" data-v="${v}">Approve</button><button class="btn ghost" style="margin:0;flex:1" data-a="payno" data-v="${v}">Reject</button></div>`:`<div class="row"><span class="mut">Status</span><b>${x.st=='approved'?'Approved':'Rejected'}</b></div>`}<button class="btn ghost" style="margin:12px 0 0" data-a="close">Close</button>`)},
 qrsave(v,a){return saveRentSettings(a)},
-qrremove(){rentDraft='';soft();toast('Review the UPI ID and tap Save details.')},
+qrremove(){
+ if(!publishingRent){
+  editRent({pq:''});
+  soft();
+  rentStatus('Image removed from preview. Clear the UPI ID too to stop UPI payments. Tap Save details to publish.');
+ }
+},
+retrysync(v,a){
+ if(S.role!=='owner'||_busy)return;
+ savePaused=false;nextSaveAt=0;
+ return lock(a,()=>saveAdmin());
+},
 qrpick(){document.getElementById('qfile').click()},
 rcpt(v){const x=S.pays[+v];if(!x||x.st!=='approved')return toast('Receipt is available after approval');sheet(`<article class="rent-receipt"><div class="rr-top"><div class="rr-brand"><span class="rr-mark">${ic('bed',19)}</span><span><b>FAZIYO PG</b><small>RENT PAYMENT RECEIPT</small></span></div><span class="rr-approved"><span>✓</span> PAID</span></div><div class="rr-amount"><small>AMOUNT PAID</small><strong>${inr(x.amt)}</strong><span>${tEsc(x.period||'Rent payment')}</span></div><div class="rr-details"><div><small>Tenant</small><b>${tEsc(x.n||'—')}</b></div><div><small>Room / Bed</small><b>${tEsc(bedDisplay(x.bed)||'—')}</b></div><div><small>Payment date</small><b>${tEsc(x.on||'—')}</b></div><div><small>Transaction reference (UTR)</small><b class="rr-utr">${tEsc(x.utr||'—')}</b></div></div><div class="rr-footer"><span>Payment approved by admin</span><b>For an official receipt, please contact the admin.</b></div></article><button class="btn ghost" style="width:100%;margin:14px 0 0" data-a="close">Close</button>`)},
 async tenantdocview(v){const t=S.tenantSession?S.tenants[S.tenantSession.index]:null;const d=await docData(t?.docs?.[v]);if(typeof d==='string'&&d.startsWith('data:')){const pdfUrl=d.startsWith('data:application/pdf')?await docPdfUrl(d):null;const body=pdfUrl?`<div class="pdf-preview"><iframe src="${pdfUrl}" style="width:100%;height:100%;min-height:0;border:0"></iframe></div><a class="btn ghost pdf-download" href="${pdfUrl}" download="${(v||'document').replace(/[^a-z0-9_-]/gi,'-')}.pdf">Download PDF</a>`:`<img src="${d}" alt="${v}" style="max-width:100%;max-height:65vh;display:block;margin:auto">`;sheet(`<b>${v}</b><div style="margin-top:12px">${body}</div><button class="btn ghost" style="margin:12px 0 0" data-a="close">Close</button>`)}else toast('Document preview unavailable')},cat(v){S.cat=v;soft()},send(){const d=$('#desc'),t=S.tenantSession?S.tenants[S.tenantSession.index]:null;if(!d.value.trim()){bad(d);return toast('Describe the problem first')}if(!t)return toast('Tenant account not found');S.comps.unshift({t:S.cat+': '+d.value.trim().slice(0,80),r:bedDisplay(t.bed),c:S.cat,st:0,me:1,email:t.em,tenantIndex:S.tenantSession.index,photo:window._complaintPhoto||''});window._complaintPhoto='';d.value='';soft();toast('Complaint submitted')},

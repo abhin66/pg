@@ -73,6 +73,13 @@ const RentUPI = (() => {
     return parseStatic(found.data);
   }
 
+  function standee(id) {
+    if (validId(id) && /^paytm\.[\w.-]+@pty$/i.test(id)) {
+      return {id, query: 'pa=' + id + '&pn=Paytm', manual: true};
+    }
+    return null;
+  }
+
   async function destination(settings, amount, room) {
     const id = String(settings?.upi || '').trim();
     const src = settings?.pq || '';
@@ -85,9 +92,8 @@ const RentUPI = (() => {
     if (!id) return null;
     // Existing Paytm standees may have been configured by ID alone.
     // Preserve their open amount. Never substitute account/IFSC text for a name.
-    if (/^paytm\.[\w.-]+@pty$/i.test(id)) {
-      return {id, query: 'pa=' + id + '&pn=Paytm', manual: true};
-    }
+    const paytm = standee(id);
+    if (paytm) return paytm;
     if (!Number.isSafeInteger(amount) || amount < 1) throw new Error('Check the rent amount.');
     const query = 'pa=' + id + '&pn=FAZIYO%20PG&am=' + amount.toFixed(2) +
       '&cu=INR&tn=' + encodeURIComponent('Rent ' + room);
@@ -126,5 +132,5 @@ const RentUPI = (() => {
     a.click();
     a.remove();
   }
-  return {validId, validImage, legacyImage, parseStatic, readImage, destination, links, save};
+  return {validId, validImage, legacyImage, parseStatic, readImage, destination, standee, links, save};
 })();
